@@ -1,0 +1,182 @@
+import os
+import json
+import sqlite3
+from datetime import datetime, timezone
+from typing import Optional, Literal, Dict, Any
+
+from fastapi import FastAPI, Request, HTTPException
+from pydantic import BaseModel
+
+DB_PATH = os.environ.get("DB_PATH", "paper.db")
+TV_SECRET = os.environ.get("TV_SECRET", "changeme")
+
+app = FastAPI(title="TradingView Paper Bot (Ledger)")
+
+def utcnow_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+def db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    return conn
+
+def init_db():
+    conn = db()
+    cur = conn.cursor()
+
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS events (
+        event_id TEXT PRIMARY KEY,
+        received_at TEXT NOT NULL,
+        payload TEXT NOT NULL
+    );
+    """)
+
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS positions (
+        symbol TEXT PRIMARY KEY,
+        side TEXT NOT NULL,          -- LONG / SHORT
+        qty INTEGER NOT NULL,
+        entry_price REAL NOT NULL,
+        stop REAL,
+        tp REAL,
+        opened_at TEXT NOT NULL
+    );
+    """)
+
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS trades (
+        trade_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        symbol TEXT NOT NULL,
+        side TEXT NOT NULL,
+        qty INTEGER NOT NULL,
+        entry_price REAL NOT NULL,
+        exit_price REAL NOT NULL,
+        pnl REAL NOT NULL,
+        reason TEXT,
+        opened_at TEXT NOT NULL,
+        closed_at TEXT NOT NULL
+    );
+    """)
+
+    conn.commit()
+    conn.close()
+
+init_db()
+
+class Signal(BaseModel):
+    secret: str
+    event_id: str
+    event: Literal["ENTRY", "EXIT"]
+    symbol: str
+    side: Literal["BUY", "SELL"]          # BUY = long entry, SELL = short entry (for ENTRY)
+    qty: int = 1
+    price: float                          # entry or exit price
+    stop: Optional[float] = None
+    tp: Optional[float] = None
+    reason: Optional[str] = None          # for EXIT
+
+@app.get("/health")
+def health():
+    return {"ok": True, "time": utcnow_iso()}
+
+@app.get("/positions")
+def get_positions():
+    conn = db()
+    rows = conn.execute("SELECT symbol, side, qty, entry_price, stop, tp, opened_at FROM positions").fetchall()
+    conn.close()
+    return [
+        {"symbol": r[0], "side": r[1], "qty": r[2], "entry_price": r[3], "stop": r[4], "tp": r[5], "opened_at": r[6]}
+        for r in rows
+    ]
+
+@app.get("/trades")
+def get_trades(limit: int = 50):
+    conn = db()
+    rows = conn.execute("""
+        SELECT trade_id, symbol, side, qty, entry_price, exit_price, pnl, reason, opened_at, closed_at
+        FROM trades
+        ORDER BY trade_id DESC
+        LIMIT ?
+    """, (limit,)).fetchall()
+    conn.close()
+    return [
+        {"trade_id": r[0], "symbol": r[1], "side": r[2], "qty": r[3], "entry_price": r[4],
+         "exit_price": r[5], "pnl": r[6], "reason": r[7], "opened_at": r[8], "closed_at": r[9]}
+        for r in rows
+    ]
+
+@app.post("/webhook")
+async def webhook(request: Request):
+    raw = await request.body()
+    if not raw:
+        raise HTTPException(400, "Empty body")
+
+    # TradingView usually sends exactly the alert message as the POST body.
+    try:
+        payload_obj: Dict[str, Any] = json.loads(raw.decode("utf-8"))
+    except Exception:
+        raise HTTPException(400, "Body must be JSON (recommended).")
+
+    try:
+        sig = Signal(**payload_obj)
+    except Exception as e:
+        raise HTTPException(400, f"Invalid payload: {e}")
+
+    if sig.secret != TV_SECRET:
+        raise HTTPException(401, "Bad secret")
+
+    conn = db()
+    cur = conn.cursor()
+
+    # idempotency: ignore duplicates
+    try:
+        cur.execute(
+            "INSERT INTO events(event_id, received_at, payload) VALUES(?,?,?)",
+            (sig.event_id, utcnow_iso(), json.dumps(payload_obj))
+        )
+    except sqlite3.IntegrityError:
+        conn.close()
+        return {"ok": True, "duplicate": True, "event_id": sig.event_id}
+
+    # paper ledger logic
+    pos = cur.execute(
+        "SELECT symbol, side, qty, entry_price, stop, tp, opened_at FROM positions WHERE symbol=?",
+        (sig.symbol,)
+    ).fetchone()
+
+    if sig.event == "ENTRY":
+        if pos is not None:
+            conn.commit()
+            conn.close()
+            return {"ok": True, "ignored": "position_already_open", "symbol": sig.symbol}
+
+        # Side mapping: ENTRY BUY => LONG, ENTRY SELL => SHORT
+        side = "LONG" if sig.side == "BUY" else "SHORT"
+        cur.execute("""
+            INSERT INTO positions(symbol, side, qty, entry_price, stop, tp, opened_at)
+            VALUES(?,?,?,?,?,?,?)
+        """, (sig.symbol, side, sig.qty, sig.price, sig.stop, sig.tp, utcnow_iso()))
+
+    else:  # EXIT
+        if pos is None:
+            conn.commit()
+            conn.close()
+            return {"ok": True, "ignored": "no_open_position", "symbol": sig.symbol}
+
+        _, pos_side, pos_qty, entry_price, _, _, opened_at = pos
+
+        # PnL in points * qty (you can convert to $ later per instrument)
+        # LONG pnl = exit - entry; SHORT pnl = entry - exit
+        pnl_points = (sig.price - entry_price) if pos_side == "LONG" else (entry_price - sig.price)
+
+        cur.execute("""
+            INSERT INTO trades(symbol, side, qty, entry_price, exit_price, pnl, reason, opened_at, closed_at)
+            VALUES(?,?,?,?,?,?,?,?,?)
+        """, (sig.symbol, pos_side, pos_qty, entry_price, sig.price, pnl_points, sig.reason, opened_at, utcnow_iso()))
+
+        cur.execute("DELETE FROM positions WHERE symbol=?", (sig.symbol,))
+
+    conn.commit()
+    conn.close()
+    return {"ok": True, "event_id": sig.event_id}
